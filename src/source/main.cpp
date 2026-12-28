@@ -14,12 +14,23 @@
 #include <cstring>
 #include <cstdlib>
 #include <malloc.h>
+#include <memory>
+#include <functional>
+#include <iterator>
+#include <utility>
+
+#include "kits.hpp"
+#include "usb_bridge.hpp"
+#include "net.hpp"
+
+extern "C" char* fake_heap_start;
+extern "C" char* fake_heap_end;
 
 namespace {
 
 // Guaranteed embedded version marker for desktop binary version detection (sources_catalog.json).
-static const char* const kOverlayVersion = "v1.5.13";
-static const char* const kOverlayVersionMarker = "SwitchUpdater v1.5.13";
+static const char* const kOverlayVersion = "v1.6.0";
+static const char* const kOverlayVersionMarker = "SwitchUpdater v1.6.0";
 
 static std::atomic<bool> g_requestRefresh{false};
 static bool g_nifmOk = false;
@@ -592,6 +603,8 @@ public:
                              HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override;
 };
 
+#include "ui_v160.inc"
+
 class SwitchUpdaterGui : public tsl::Gui {
 private:
     updater::UpdaterStatus m_status;
@@ -613,6 +626,11 @@ private:
     tsl::elm::ListItem* m_installNonCoreItem = nullptr;
     tsl::elm::ListItem* m_hekateItem = nullptr;
     bool m_promptChecked = false;
+    tsl::elm::ListItem* m_profileItem = nullptr;
+    tsl::elm::ListItem* m_preludeItem = nullptr;
+    tsl::elm::ListItem* m_arcItem = nullptr;
+    tsl::elm::ListItem* m_kitItem = nullptr;
+    tsl::elm::ListItem* m_usbItem = nullptr;
 
     void reloadData() {
         m_status = updater::readUpdaterStatus();
@@ -635,6 +653,7 @@ private:
         if (m_wifiLinkItem)    m_wifiLinkItem->setValue(linkLabel(m_status));
         if (m_lastPingedItem)  m_lastPingedItem->setValue(m_status.lastPinged);
         if (m_heartbeatItem)   m_heartbeatItem->setValue(m_heartbeat.summary);
+        if (m_usbItem)         m_usbItem->setValue(usbBridgeSummary());
     }
 
     std::vector<std::string> switchPendingList() const {
@@ -921,7 +940,7 @@ public:
                     borderColor = tsl::Color(0xF, 0xB, 0x2, 0xF);
                     titleColor  = tsl::Color(0xF, 0xC, 0x3, 0xF);
                     headline    = "No Smash sync yet";
-                    subtitle    = "Run Smash scan in PC app v1.4.0";
+                    subtitle    = "Run Smash scan in PC app 1.4.0";
                 } else if (smashPending > 0) {
                     bgColor     = tsl::Color(0x5, 0x1, 0x1, 0xC);
                     borderColor = tsl::Color(0xF, 0x3, 0x3, 0xF);
@@ -1033,6 +1052,21 @@ public:
             }
         }
 
+        // 1.6.0: profiles, Prelude, ARCropolis workspace and kit installers.
+        list->addItem(new tsl::elm::CategoryHeader(g_activeTab == 0 ? "Profiles & Kits" : "Smash Profiles & Kits"));
+        auto addV160 = [list](const std::string& label, const std::string& value) {
+            auto* it = new tsl::elm::ListItem(label, value);
+            it->setClickListener([](u64) { return false; });
+            list->addItem(it);
+            return it;
+        };
+        g_v160Dirty = false;
+        m_profileItem = addV160("Mod Profile", profileSummary());
+        if (g_activeTab == 1) m_arcItem = addV160("ARCropolis Workspace", arcSummary());
+        m_preludeItem = addV160("Prelude / Nextendo", preludeSummary());
+        if (g_activeTab == 0) m_usbItem = addV160("USB Bridge", usbBridgeSummary());
+        m_kitItem = addV160(g_activeTab == 0 ? "Starter Kit" : "Smasher's Kit", "Essentials / Optional");
+
         // Actions
         list->addItem(new tsl::elm::CategoryHeader("Actions"));
 
@@ -1132,6 +1166,11 @@ public:
     void activateFocused() {
         tsl::elm::Element* f = this->getFocusedElement();
         const u64 now = armTicksToNs(armGetSystemTick());
+        if (f != nullptr && f == m_profileItem) { openProfiles(); return; }
+        if (f != nullptr && f == m_preludeItem) { openPrelude(); return; }
+        if (f != nullptr && f == m_arcItem) { openArc(); return; }
+        if (f != nullptr && f == m_usbItem) { openUsbBridge(); return; }
+        if (f != nullptr && f == m_kitItem) { openKit(g_activeTab == 1); return; }
         if (f != nullptr && f == m_requestItem) {
             auto unsafeItems = collectUnsafePending();
             if (!unsafeItems.empty()) {
@@ -1169,6 +1208,7 @@ public:
             tsl::changeTo<HekateRebootConfirmGui>();
             return;
         } else if (f != nullptr && f == m_refreshItem) {
+            clearPreludeCache();
             g_hold.confirm = "Status refreshed";
             g_hold.confirmUntilNs = now + kDpadConfirmNs;
             tsl::swapTo<SwitchUpdaterGui>();
@@ -1240,6 +1280,13 @@ public:
         if (g_overlayShownAgain) {
             g_overlayShownAgain = false;
             m_promptChecked = false;
+        }
+        if (g_v160Dirty) {
+            g_v160Dirty = false;
+            if (m_profileItem) m_profileItem->setValue(profileSummary());
+            if (m_preludeItem) m_preludeItem->setValue(preludeSummary());
+            if (m_arcItem) m_arcItem->setValue(arcSummary());
+            if (m_usbItem) m_usbItem->setValue(usbBridgeSummary());
         }
         if (g_requestRefresh.exchange(false, std::memory_order_acq_rel)) {
             tsl::swapTo<SwitchUpdaterGui>();
@@ -1555,6 +1602,7 @@ public:
         g_nifmOk = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     }
     virtual void exitServices() override {
+        abortJob();
         if (g_nifmOk) {
             nifmExit();
             g_nifmOk = false;
@@ -1563,7 +1611,9 @@ public:
 
     virtual void onShow() override {
         writeConsoleInfo();
+        syncUserNames();
         g_overlayShownAgain = true;
+        clearPreludeCache();
         g_requestRefresh.store(true, std::memory_order_release);
         resetHold();
     }
@@ -1572,6 +1622,7 @@ public:
 
     virtual std::unique_ptr<tsl::Gui> loadInitialGui() override {
         writeConsoleInfo();
+        syncUserNames();
         return initially<SwitchUpdaterGui>();
     }
 };
