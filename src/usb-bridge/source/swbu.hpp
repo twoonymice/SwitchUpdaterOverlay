@@ -353,24 +353,73 @@ struct Bridge {
     std::function<bool()> open;       // init usbDs
     std::function<void()> close;      // usbDsExit
     std::function<bool()> configured; // host has configured the device
+    std::function<bool()> lost;       // optional: usb:ds session was taken away / reset
+    std::function<std::string()> failReason; // optional: why the last open() failed
+    std::function<bool()> sysDvr;     // optional: sys-dvr process present
     bool up = false;
-    usbb::State last = usbb::State::None;
+    usbb::Published last;
     int retry = 0;
+    int fails = 0;          // consecutive failed open() calls
+    bool conflict = false;
+    std::string reason;
+    bool dvr = false;
+    int dvrTick = 0;
+
+    static constexpr int kConflictAfter = 2; // failed claims in a row before reporting
+
+    void checkDvr(bool force) {
+        if (!sysDvr) return;
+        if (force || dvrTick <= 0) { dvr = sysDvr(); dvrTick = 10; }
+        else --dvrTick;
+    }
+    void setConflict(bool c, const std::string& why) {
+        conflict = c;
+        reason = c ? why : std::string();
+    }
+    std::string whyFailed() {
+        if (dvr) return "sys_dvr";
+        std::string r = failReason ? failReason() : std::string();
+        return r.empty() ? std::string("usb_ds_busy") : r;
+    }
+    void out(usbb::State s) { usbb::publish(last, s, conflict, reason, dvr); }
 
     // Call periodically. Returns true while USB is up.
     bool tick() {
         if (usbb::paused()) {
             if (up) { close(); up = false; }
             retry = 0;
-            usbb::publish(last, usbb::State::Paused);
+            fails = 0;
+            setConflict(false, "");
+            checkDvr(false);
+            out(usbb::State::Paused);
             return false;
         }
-        if (!up) {
-            if (retry > 0) { --retry; usbb::publish(last, usbb::State::Standby); return false; }
-            up = open();
-            if (!up) retry = 10;
+        if (up && lost && lost()) {
+            // Another USB tool reset or took over usb:ds while we held it.
+            close();
+            up = false;
+            retry = 2;
+            checkDvr(true);
+            setConflict(true, dvr ? "sys_dvr" : "usb_ds_preempted");
         }
-        usbb::publish(last, up && configured() ? usbb::State::Connected : usbb::State::Standby);
+        if (!up) {
+            if (retry > 0) { --retry; checkDvr(false); out(usbb::State::Standby); return false; }
+            up = open();
+            if (!up) {
+                retry = 10;
+                if (fails < 1000) ++fails;
+                checkDvr(true);
+                std::string why = whyFailed();
+                if (fails >= kConflictAfter && why != "unsupported_hos") setConflict(true, why);
+            } else {
+                fails = 0;
+                setConflict(false, "");
+            }
+        }
+        checkDvr(false);
+        bool cfg = up && configured();
+        if (cfg && conflict) setConflict(false, ""); // host configured us: we hold the port
+        out(cfg ? usbb::State::Connected : usbb::State::Standby);
         return up;
     }
     void drop() { if (up) { close(); up = false; } retry = 2; }

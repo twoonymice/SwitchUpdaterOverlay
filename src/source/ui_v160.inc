@@ -391,6 +391,43 @@ static bool usbBridgeRunning() {
     return R_SUCCEEDED(rc) && pid != 0;
 }
 static std::string usbBridgeSummary() { return usbb::label(usbb::installed() && usbBridgeRunning()); }
+static bool sysDvrRunning() {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntInitialize())) return false;
+    Result rc = pmdmntGetProcessId(&pid, usbb::kSysDvrTid);
+    pmdmntExit();
+    return R_SUCCEEDED(rc) && pid != 0;
+}
+// Live check: USB Bridge installed, running and not paused, and a USB conflict is reported.
+static bool usbConflictActive(usbb::StatusInfo& st, bool& dvr) {
+    st = usbb::readStatusInfo();
+    bool installed = usbb::installed();
+    bool running = installed && usbBridgeRunning();
+    bool paused = usbb::paused();
+    dvr = false;
+    if (!installed || !running || paused || !st.conflict) return false;
+    dvr = sysDvrRunning();
+    return usbb::bannerVisible(installed, running, paused, st, dvr);
+}
+static void addUsbConflictBanner(tsl::elm::List* list, const usbb::StatusInfo& st, bool dvr) {
+    std::string text = usbb::bannerText(st, dvr);
+    std::vector<std::string> lines;
+    for (auto& l : updater::wrapText(text, 38)) lines.push_back(l);
+    const s32 h = static_cast<s32>(16 + lines.size() * 19);
+    list->addItem(new tsl::elm::CustomDrawer([lines, h](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 hh) {
+        (void)hh;
+        const s32 bx = x + 4, by = y + 3, bw = w - 8, bh = h - 6;
+        r->drawRect(bx, by, bw, bh, r->a(tsl::Color(0x6, 0x2, 0x1, 0xE)));
+        r->drawRect(bx, by, 4, bh, r->a(kBad));
+        s32 cy = y + 22;
+        for (const auto& l : lines) { r->drawString(l, false, bx + 12, cy, 15, r->a(tsl::Color(0xF, 0xD, 0x8, 0xF))); cy += 19; }
+    }), h);
+}
+static void pauseUsbBridgeNow() {
+    bool ok = usbb::setPaused(true);
+    commitSd(); markChanged();
+    flash(ok ? "USB Bridge paused. USB port freed." : "Could not pause USB Bridge");
+}
 static void openUsbBridge() {
     openMenu("USB Bridge", [](MenuGui& m, tsl::elm::List* list) {
         if (!usbb::installed()) {
@@ -399,6 +436,13 @@ static void openUsbBridge() {
             return;
         }
         bool running = usbBridgeRunning();
+        usbb::StatusInfo cst;
+        bool cdvr = false;
+        bool conflict = usbConflictActive(cst, cdvr);
+        if (conflict) {
+            addUsbConflictBanner(list, cst, cdvr);
+            m.add(list, "Pause USB Bridge Now", "", []() { pauseUsbBridgeNow(); });
+        }
         std::string st = usbb::label(running);
         auto* s = new tsl::elm::ListItem("Status", st);
         if (st == "Connected") s->setValueColor(kGood);
@@ -409,6 +453,11 @@ static void openUsbBridge() {
             st = now;
             s->setValue(now);
             s->setValueColor(now == "Connected" ? kGood : tsl::Color(0xD, 0xD, 0xD, 0xF));
+        };
+        m.onTick = [prev = m.onTick, conflict]() mutable {
+            if (prev) prev();
+            usbb::StatusInfo c2; bool d2 = false;
+            if (usbConflictActive(c2, d2) != conflict) markChanged();
         };
         bool p = usbb::paused();
         m.add(list, p ? "Resume USB Bridge" : "Pause USB Bridge", "", [p]() {

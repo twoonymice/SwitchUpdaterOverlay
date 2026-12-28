@@ -48,6 +48,11 @@ Paths are UTF-8, relative to the SD root, use `/`, and are at most 512 bytes. An
 ## Pause and status
 - `config/switch_updater/usb_bridge_paused`: while present, `usb:ds` is fully closed.
 - `config/switch_updater/usb_bridge_status.txt`: `connected`, `standby` or `paused`, written only on changes.
+- USB collision alert: the status file keeps the state on line 1 and adds `conflict=0|1`, `conflict_reason=...` and `sys_dvr=0|1`.
+  - `conflict=1` after 2 failed `usb:ds` claims in a row (reasons `usb_ds_init_failed_0x...`, `usb_ds_register_failed_0x...`, `usb_ds_enable_failed_0x...`, `usb_ds_setup_failed_0x...`), or right away when `usbDsGetState` fails while the bridge holds `usb:ds` (`usb_ds_preempted`). If the sys-dvr process (`0100000000000D50`) is present at that moment, the reason is `sys_dvr`.
+  - Cleared (`conflict=0`) when the bridge claims `usb:ds` again, when a host configures it, or while paused.
+  - sys-dvr running by itself is only recorded in `sys_dvr`; it is not a conflict, because sys-dvr is a boot sysmodule that only uses USB while streaming.
+  - SwitchUpdater.ovl shows the warning banner and `Pause USB Bridge Now` only when the bridge is installed, running, not paused, and `conflict=1`.
 
 ## Tests
 `g++ -std=c++17 -Isrc/usb-bridge/source -Isrc/source tests/test_usb.cpp -o test_usb && ./test_usb`

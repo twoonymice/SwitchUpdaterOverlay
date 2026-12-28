@@ -46,6 +46,7 @@ void __appExit(void) {
 static constexpr u64 kMs = 1000000ULL;
 static constexpr u64 kSmash = 0x01006A800016E000ULL;
 
+static const char* g_setupStage = "usb_ds_setup_failed";
 static UsbDsInterface* g_if = nullptr;
 static UsbDsEndpoint* g_in = nullptr;
 static UsbDsEndpoint* g_out = nullptr;
@@ -75,6 +76,7 @@ static Result usbSetup() {
         0x07, USB_DT_DEVICE_CAPABILITY, 0x02, 0x02, 0x00, 0x00, 0x00,
         0x0A, USB_DT_DEVICE_CAPABILITY, 0x03, 0x00, 0x0E, 0x00, 0x03, 0x00, 0x00, 0x00};
     if (R_SUCCEEDED(rc)) rc = usbDsSetBinaryObjectStore(bos, sizeof(bos));
+    g_setupStage = "usb_ds_register_failed";
     if (R_SUCCEEDED(rc)) rc = usbDsRegisterInterface(&g_if);
     if (R_FAILED(rc)) return rc;
 
@@ -106,21 +108,56 @@ static Result usbSetup() {
     rc = usbDsInterface_RegisterEndpoint(g_if, &g_out, out.bEndpointAddress);
     if (R_SUCCEEDED(rc)) rc = usbDsInterface_RegisterEndpoint(g_if, &g_in, in.bEndpointAddress);
     if (R_SUCCEEDED(rc)) usbDsEndpoint_SetZlt(g_in, false);
+    if (R_SUCCEEDED(rc)) g_setupStage = "usb_ds_enable_failed";
     if (R_SUCCEEDED(rc)) rc = usbDsInterface_EnableInterface(g_if);
     if (R_SUCCEEDED(rc)) rc = usbDsEnable();
     return rc;
 }
 
+// Last failed usb:ds claim, for conflict_reason in usb_bridge_status.txt.
+static std::string g_failStage;
+static Result g_failRc = 0;
+
 static bool usbOpen() {
-    if (!hosversionAtLeast(5, 0, 0)) return false;
-    if (R_FAILED(usbDsInitialize())) return false;
-    if (R_FAILED(usbSetup())) { usbDsExit(); g_if = nullptr; g_in = g_out = nullptr; return false; }
+    g_failStage.clear();
+    g_failRc = 0;
+    g_setupStage = "usb_ds_setup_failed";
+    if (!hosversionAtLeast(5, 0, 0)) { g_failStage = "unsupported_hos"; return false; }
+    Result rc = usbDsInitialize();
+    if (R_FAILED(rc)) { g_failStage = "usb_ds_init_failed"; g_failRc = rc; return false; }
+    rc = usbSetup();
+    if (R_FAILED(rc)) {
+        g_failStage = g_setupStage;
+        g_failRc = rc;
+        usbDsExit();
+        g_if = nullptr; g_in = g_out = nullptr;
+        return false;
+    }
     return true;
+}
+static std::string usbFailReason() {
+    if (g_failStage.empty()) return "usb_ds_busy";
+    char b[48];
+    std::snprintf(b, sizeof b, "%s_0x%08x", g_failStage.c_str(), unsigned(g_failRc));
+    return b;
 }
 static void usbClose() { usbDsExit(); g_if = nullptr; g_in = g_out = nullptr; }
 static bool usbConfigured() {
     UsbState s = UsbState_Detached;
     return R_SUCCEEDED(usbDsGetState(&s)) && s == UsbState_Configured;
+}
+// While we hold usb:ds, GetState only fails if our session was reset or taken away.
+static bool usbLost() {
+    UsbState s = UsbState_Detached;
+    return R_FAILED(usbDsGetState(&s));
+}
+// sys-dvr (0100000000000D50): pm:dmnt / pm:info are already permitted for the Smash check.
+static bool sysDvrRunning() {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntInitialize())) return false;
+    Result rc = pmdmntGetProcessId(&pid, usbb::kSysDvrTid);
+    pmdmntExit();
+    return R_SUCCEEDED(rc) && pid != 0;
 }
 static u32 maxPacket() {
     UsbDeviceSpeed s = UsbDeviceSpeed_High;
@@ -255,6 +292,7 @@ int main(int, char**) {
 
     swbu::Bridge br;
     br.open = usbOpen; br.close = usbClose; br.configured = usbConfigured;
+    br.lost = usbLost; br.failReason = usbFailReason; br.sysDvr = sysDvrRunning;
 
     svcSleepThread(3000 * kMs); // let boot settle before claiming USB
     for (;;) {

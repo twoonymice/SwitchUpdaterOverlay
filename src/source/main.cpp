@@ -631,6 +631,9 @@ private:
     tsl::elm::ListItem* m_arcItem = nullptr;
     tsl::elm::ListItem* m_kitItem = nullptr;
     tsl::elm::ListItem* m_usbItem = nullptr;
+    tsl::elm::ListItem* m_usbPauseItem = nullptr;
+    bool m_usbConflict = false;
+    u64 m_usbConflictTick = 0;
 
     void reloadData() {
         m_status = updater::readUpdaterStatus();
@@ -737,6 +740,21 @@ public:
                           (g_consoleInfoSummary.empty() ? "" : ("  " + g_consoleInfoSummary));
         auto* frame = new DpadOverlayFrame("Switch Auto-Updater", sub);
         auto* list = new tsl::elm::List();
+
+        // 1.6.0: USB Bridge collision alert (top of the main menu).
+        {
+            usbb::StatusInfo cst;
+            bool cdvr = false;
+            m_usbConflict = usbConflictActive(cst, cdvr);
+            if (m_usbConflict) {
+                addUsbConflictBanner(list, cst, cdvr);
+                m_usbPauseItem = new tsl::elm::ListItem("Pause USB Bridge Now", "");
+                m_usbPauseItem->setClickListener([](u64) { return false; });
+                list->addItem(m_usbPauseItem);
+            } else {
+                m_usbPauseItem = nullptr;
+            }
+        }
 
         // Top bar: Live FTP IP:port + Switch Mods / Smash Mods tab indicator
         list->addItem(new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* renderer, s32 x, s32 y, s32 w, s32 h) {
@@ -1170,6 +1188,7 @@ public:
         if (f != nullptr && f == m_preludeItem) { openPrelude(); return; }
         if (f != nullptr && f == m_arcItem) { openArc(); return; }
         if (f != nullptr && f == m_usbItem) { openUsbBridge(); return; }
+        if (f != nullptr && f == m_usbPauseItem) { pauseUsbBridgeNow(); return; }
         if (f != nullptr && f == m_kitItem) { openKit(g_activeTab == 1); return; }
         if (f != nullptr && f == m_requestItem) {
             auto unsafeItems = collectUnsafePending();
@@ -1287,6 +1306,14 @@ public:
             if (m_preludeItem) m_preludeItem->setValue(preludeSummary());
             if (m_arcItem) m_arcItem->setValue(arcSummary());
             if (m_usbItem) m_usbItem->setValue(usbBridgeSummary());
+        }
+        {
+            const u64 t = armGetSystemTick();
+            if (armTicksToNs(t - m_usbConflictTick) > 1'000'000'000ULL) {
+                m_usbConflictTick = t;
+                usbb::StatusInfo cst; bool cdvr = false;
+                if (usbConflictActive(cst, cdvr) != m_usbConflict) { tsl::swapTo<SwitchUpdaterGui>(); return; }
+            }
         }
         if (g_requestRefresh.exchange(false, std::memory_order_acq_rel)) {
             tsl::swapTo<SwitchUpdaterGui>();

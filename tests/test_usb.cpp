@@ -25,6 +25,7 @@ static std::string wr(uint64_t off, uint8_t fl, const std::string& p, const std:
     uint8_t b[12]; w64(b, off); b[8] = fl; b[9] = 0; w16(b + 10, uint16_t(p.size()));
     return std::string((char*)b, 12) + p + d;
 }
+static bool ST(const char* st) { return usbb::readStatus() == usbb::parseState(st) && !usbb::readStatusInfo().conflict; }
 static std::string T(const std::string& p) { std::string s; readText(p, s, 1 << 20); return s; }
 
 int main() {
@@ -177,21 +178,116 @@ int main() {
     b.open = [&]() { ++opens; return canOpen; };
     b.close = [&]() { ++closes; };
     b.configured = [&]() { return cfg; };
-    CHECK(b.tick() && opens == 1 && T(usbb::kStatus) == "standby\n" && usbb::label(true) == "Standby");
+    CHECK(b.tick() && opens == 1 && ST("standby") && usbb::label(true) == "Standby");
     writeText(usbb::kStatus, "sentinel");
     b.tick(); CHECK(T(usbb::kStatus) == "sentinel"); // no rewrite without a transition
-    cfg = true; b.tick(); CHECK(T(usbb::kStatus) == "connected\n" && usbb::label(true) == "Connected");
+    cfg = true; b.tick(); CHECK(ST("connected") && usbb::label(true) == "Connected");
     CHECK(usbb::setPaused(true) && usbb::label(true) == "Paused");
     CHECK(call(PING).st == ERR_PAUSED);
-    CHECK(!b.tick() && closes == 1 && T(usbb::kStatus) == "paused\n");
+    CHECK(!b.tick() && closes == 1 && ST("paused"));
     CHECK(!b.tick() && closes == 1 && opens == 1);
     CHECK(usbb::setPaused(false) && !exists(usbb::kPause));
-    CHECK(b.tick() && opens == 2 && T(usbb::kStatus) == "connected\n");
+    CHECK(b.tick() && opens == 2 && ST("connected"));
     CHECK(call(PING).st == OK);
     b.drop(); CHECK(closes == 2);
     canOpen = false;
     for (int i = 0; i < 5; ++i) CHECK(!b.tick());
-    CHECK(opens == 3 && T(usbb::kStatus) == "standby\n");
+    CHECK(opens == 3 && ST("standby"));
+
+    // ---- USB collision alert (1.0.0)
+    {
+        usbb::StatusInfo si = usbb::parseStatus("standby\nconflict=1\nconflict_reason=usb_ds_init_failed_0x00000000\nsys_dvr=1\n");
+        CHECK(si.state == usbb::State::Standby && si.conflict && si.reason == "usb_ds_init_failed_0x00000000" && si.sysDvr);
+        si = usbb::parseStatus("standby\n");  // legacy 1.0.0 file
+        CHECK(si.state == usbb::State::Standby && !si.conflict && si.reason.empty() && !si.sysDvr);
+        si = usbb::parseStatus("connected\r\nconflict=0\r\nconflict_reason=stale\r\n");
+        CHECK(si.state == usbb::State::Connected && !si.conflict && si.reason.empty());
+        si = usbb::parseStatus("paused\nconflict=1\nconflict_reason=x\n");
+        CHECK(si.state == usbb::State::Paused && si.conflict);
+        si = usbb::parseStatus("garbage\nconflict=yes\n");
+        CHECK(si.state == usbb::State::None && !si.conflict);
+        CHECK(usbb::parseStatus("").state == usbb::State::None);
+
+        // banner visibility
+        usbb::StatusInfo c; c.state = usbb::State::Standby; c.conflict = true; c.reason = "usb_ds_busy";
+        usbb::StatusInfo ok; ok.state = usbb::State::Connected;
+        usbb::StatusInfo pz; pz.state = usbb::State::Paused;
+        CHECK(usbb::bannerVisible(true, true, false, c, false));
+        CHECK(!usbb::bannerVisible(true, true, true, c, false));    // paused: hidden
+        CHECK(!usbb::bannerVisible(true, false, false, c, false));   // bridge not running
+        CHECK(!usbb::bannerVisible(false, true, false, c, false));   // not installed
+        CHECK(!usbb::bannerVisible(true, true, false, ok, false));   // no conflict
+        CHECK(!usbb::bannerVisible(true, true, false, ok, true));    // sys-dvr running alone: no false positive
+        CHECK(!usbb::bannerVisible(true, true, false, pz, false));
+        CHECK(usbb::bannerText(c, false).find("Pause USB Bridge") != std::string::npos);
+        CHECK(usbb::bannerText(c, false).find("Sphaira / DBI / Tinfoil / sys-dvr") != std::string::npos);
+        CHECK(usbb::bannerText(c, true).find("sys-dvr is running") != std::string::npos);
+
+        // state machine: conflict flag set / cleared
+        removeFile(usbb::kPause);
+        bool canOpen2 = true, lostNow = false, dvrNow = false; int opens2 = 0;
+        std::string why = "usb_ds_init_failed_0x00001234";
+        Bridge c2;
+        c2.open = [&]() { ++opens2; return canOpen2; };
+        c2.close = [&]() {};
+        c2.configured = [&]() { return false; };
+        c2.lost = [&]() { return lostNow; };
+        c2.failReason = [&]() { return why; };
+        c2.sysDvr = [&]() { return dvrNow; };
+        canOpen2 = false;
+        CHECK(!c2.tick() && !usbb::readStatusInfo().conflict);          // first failure: not yet a conflict
+        for (int i = 0; i < 10; ++i) c2.tick();
+        CHECK(!c2.tick() && opens2 == 2);
+        si = usbb::readStatusInfo();
+        CHECK(si.state == usbb::State::Standby && si.conflict && si.reason == why && !si.sysDvr);
+        CHECK(usbb::bannerVisible(true, true, false, si, false));
+        std::string snap = T(usbb::kStatus);
+        c2.tick(); CHECK(T(usbb::kStatus) == snap);                     // no rewrite without change
+        dvrNow = true;
+        for (int i = 0; i < 11; ++i) c2.tick();
+        si = usbb::readStatusInfo();
+        CHECK(si.conflict && si.reason == "sys_dvr" && si.sysDvr);
+        dvrNow = false;
+        CHECK(usbb::setPaused(true));
+        CHECK(!c2.tick());
+        si = usbb::readStatusInfo();
+        CHECK(si.state == usbb::State::Paused && !si.conflict && si.reason.empty());
+        CHECK(!usbb::bannerVisible(true, true, usbb::paused(), si, false));
+        CHECK(usbb::setPaused(false));
+        canOpen2 = true;
+        CHECK(c2.tick());
+        si = usbb::readStatusInfo();
+        CHECK(si.state == usbb::State::Standby && !si.conflict && si.reason.empty());
+
+        // preemption while holding usb:ds
+        lostNow = true;
+        CHECK(!c2.tick());
+        si = usbb::readStatusInfo();
+        CHECK(si.conflict && si.reason == "usb_ds_preempted");
+        lostNow = false;
+        c2.tick(); c2.tick();
+        CHECK(c2.tick() && c2.up && !usbb::readStatusInfo().conflict);
+
+        // host configured clears a conflict
+        c2.drop();
+        canOpen2 = false;
+        for (int i = 0; i < 30; ++i) c2.tick();
+        CHECK(usbb::readStatusInfo().conflict);
+        canOpen2 = true;
+        c2.configured = [&]() { return true; };
+        for (int i = 0; i < 12; ++i) c2.tick();
+        si = usbb::readStatusInfo();
+        CHECK(c2.up && si.state == usbb::State::Connected && !si.conflict);
+
+        // unsupported firmware is not reported as a USB conflict
+        why = "unsupported_hos";
+        canOpen2 = false;
+        Bridge c3;
+        c3.open = [&]() { return canOpen2; }; c3.close = [&]() {}; c3.configured = [&]() { return false; };
+        c3.failReason = [&]() { return why; };
+        for (int i = 0; i < 40; ++i) c3.tick();
+        CHECK(!usbb::readStatusInfo().conflict);
+    }
 
     std::system(("rm -rf " + root).c_str());
     std::printf("%d passed, %d failed\n", pass, fail);
